@@ -1388,6 +1388,50 @@ def gerar_paginas_equipe(data: dict, timestamp: str) -> None:
         '<tr><td>80% ou mais</td><td class="dir"><strong>R$ 600</strong></td></tr></tbody></table></div>'
     )
 
+
+    # ---------- RENOVACAO POR MES DE ENTRADA (meta 30%) ----------
+    coortes = data.get("coortes") or {}
+    meta_r = coortes.get("meta", 30)
+    geral = coortes.get("geral") or {}
+    nomes_curtos = {"01": "jan", "02": "fev", "03": "mar", "04": "abr", "05": "mai", "06": "jun",
+                    "07": "jul", "08": "ago", "09": "set", "10": "out", "11": "nov", "12": "dez"}
+    linhas_co = ""
+    for c in (coortes.get("meses") or [])[-12:]:
+        rot = f'{nomes_curtos.get(c["mes"][5:], c["mes"][5:])}/{c["mes"][2:4]}'
+        tx = c.get("taxa")
+        if c["elegiveis"] < 5 or tx is None:
+            chip = '<span class="chip chip-azul">em andamento</span>'
+        elif tx >= meta_r:
+            chip = f'<span class="chip chip-verde">{str(tx).replace(".", ",")}%</span>'
+        elif tx >= meta_r * 2 / 3:
+            chip = f'<span class="chip chip-amarela">{str(tx).replace(".", ",")}%</span>'
+        else:
+            chip = f'<span class="chip chip-vermelha">{str(tx).replace(".", ",")}%</span>'
+        linhas_co += (f'<tr><td><strong>{rot}</strong></td><td class="dir">{c["novos"]}</td>'
+                      f'<td class="dir">{c["elegiveis"]}</td><td class="dir">{c["renovaram"]}</td>'
+                      f'<td class="dir">{chip}</td></tr>')
+    tx_g = geral.get("taxa")
+    if tx_g is None:
+        coorte_html = ""
+    else:
+        cor_g = "#10b981" if tx_g >= meta_r else "#f59e0b" if tx_g >= meta_r * 2 / 3 else "#ef4444"
+        coorte_html = (
+            f'<div class="card"><h2>Renovação do 1º plano · meta {meta_r}%</h2>'
+            '<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">'
+            f'<div class="num" style="color:{cor_g}">{str(tx_g).replace(".", ",")}%</div>'
+            f'<div class="sub" style="text-align:right">{geral.get("renovaram", 0)} de {geral.get("elegiveis", 0)} pacientes novos<br>renovaram depois do 1º plano</div></div>'
+            f'<div class="bar"><div style="width:{min(round(tx_g / meta_r * 100), 100)}%;background:{cor_g}"></div></div>'
+            '<table style="margin-top:14px"><thead><tr><th>Entrou em</th><th class="dir">Novos</th>'
+            '<th class="dir">Já podiam renovar</th><th class="dir">Renovaram</th><th class="dir">Taxa</th></tr></thead>'
+            f'<tbody>{linhas_co}</tbody></table>'
+            '<ul class="regras" style="margin-top:10px">'
+            '<li>Cada linha é o grupo de pacientes que fecharam o <strong>primeiro</strong> plano naquele mês.</li>'
+            '<li>"Já podiam renovar" = o 1º plano terminou há mais de 30 dias. Os outros ainda estão no plano.</li>'
+            '<li>Renovou = comprou de novo (lançado como Renovação ou nova compra perto do fim do plano).</li>'
+            '<li>É uma conta diferente da taxa do bônus: aqui só entra quem chegou como paciente novo.</li>'
+            '</ul></div>'
+        )
+
     carteira = ano_d.get("carteira", []) or []
     venc_prox = [c for c in carteira if 0 <= c["dias"] <= 30]
     venc_rec = sorted([c for c in carteira if -30 <= c["dias"] < 0], key=lambda c: -c["dias"])
@@ -1431,7 +1475,7 @@ def gerar_paginas_equipe(data: dict, timestamp: str) -> None:
         '</ul></div>'
     )
 
-    corpo_r = tiles + bonus + cart_html + regras_r
+    corpo_r = tiles + coorte_html + bonus + cart_html + regras_r
     pagina_r = _pagina("Renovação & Carteira", f"Nutri Rafael Albergaria · {nome_mes}/{ano}", corpo_r, gerado_em)
     out_r = OUTPUT_PATH.parent / "equipe-renovacao.html"
     out_r.write_text(pagina_r, encoding="utf-8")

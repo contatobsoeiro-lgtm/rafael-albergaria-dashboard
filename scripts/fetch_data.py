@@ -622,8 +622,101 @@ def build_data_object(df: pd.DataFrame) -> dict:
     latest = anos[-1]
     data["all"] = data[latest]["all"]
 
+    try:
+        data["coortes"] = calc_coortes(df)
+    except Exception as e:  # nao derruba o painel se a conta falhar
+        print(f"[fetch] AVISO: renovacao por coorte falhou: {e}")
+        data["coortes"] = {"meta": META_RENOVACAO, "meses": [], "geral": None}
+
     return data
 
+
+
+# ── RENOVACAO POR MES DE ENTRADA (coortes) ───────────────────────────
+# Regra combinada com a Bia em 14/12/2026 (analise de arquitetura de receita):
+#   - Paciente = nome normalizado (sem acento, sem parenteses, minusculo).
+#   - Entra na coorte do mes da PRIMEIRA compra de plano, se essa compra foi
+#     "Nova Venda". Quem aparece pela primeira vez como "Renovacao" ja era
+#     paciente antes da planilha e fica fora.
+#   - Plano = Consultoria (com ou sem video), Presencial, Hibrido, Plano Gustavo
+#     ou Plano Eliseu. Permuta, Adicional, ClassFit, Desafio e Outro ficam fora.
+#   - Fim do 1o plano = data + duracao (Mensal 1, Trimestral 3, Semestral 6,
+#     Anual 12, Recorrente 6, VIP/Premium/Basico 1 mes).
+#   - Elegivel quando ja passaram 30 dias do fim do 1o plano.
+#   - Renovou se tem depois uma venda lancada como "Renovacao", ou uma nova
+#     compra de plano (25+ dias depois da anterior) feita a partir de 45 dias
+#     antes do fim do 1o plano.
+META_RENOVACAO = 30
+_TIPOS_PLANO = {"consultoria sem video", "consultoria com video", "presencial",
+                "hibrido", "plano gustavo", "plano eliseu"}
+_DUR_1O_PLANO = {"MENSAL": 1, "TRIMESTRAL": 3, "SEMESTRAL": 6, "ANUAL": 12,
+                 "RECORRENTE": 6, "VIP": 1, "PREMIUM": 1, "BASICO": 1}
+
+
+def _ascii_low(x) -> str:
+    x = unicodedata.normalize("NFKD", str(x or "")).encode("ascii", "ignore").decode("ascii")
+    return x.lower().strip()
+
+
+def _nome_paciente(x) -> str:
+    n = re.sub(r"\(.*?\)", " ", _ascii_low(x))
+    n = re.sub(r"[^a-z ]", " ", n)
+    return " ".join(n.split())
+
+
+def calc_coortes(df: pd.DataFrame, hoje=None) -> dict:
+    """Taxa de renovacao do 1o plano por mes de entrada do paciente novo."""
+    vazio = {"meta": META_RENOVACAO, "meses": [], "geral": None}
+    if not {"paciente", "operacao", "tipo"}.issubset(df.columns):
+        print("[fetch] AVISO: sem Paciente/Operacao/Tipo, renovacao por coorte nao calculada")
+        return vazio
+    hoje = pd.Timestamp(hoje or pd.Timestamp.today()).normalize()
+    d = df.copy()
+    d["_pac"] = d["paciente"].map(_nome_paciente)
+    d["_tipo"] = d["tipo"].map(_ascii_low)
+    d["_op"] = d["operacao"].map(_ascii_low)
+    planos = d[(d["_pac"] != "") & d["_tipo"].isin(_TIPOS_PLANO)
+               & (d["modalidade"] != "PERMUTA")].sort_values("data")
+
+    linhas = []
+    for pac, g in planos.groupby("_pac", sort=False):
+        g = g.sort_values("data")
+        f = g.iloc[0]
+        if f["_op"] != "nova venda":
+            continue
+        meses = _DUR_1O_PLANO.get(str(f["modalidade"]).upper(), 3)
+        fim1 = f["data"] + pd.DateOffset(months=meses)
+        eventos = [f["data"]]
+        for dt in g["data"].iloc[1:]:
+            if (dt - eventos[-1]).days >= 25:
+                eventos.append(dt)
+        depois = g.iloc[1:]
+        renovou = bool((depois["_op"] == "renovacao").any()) or any(
+            e >= fim1 - pd.Timedelta(days=45) for e in eventos[1:])
+        linhas.append({"mes": f["data"].strftime("%Y-%m"),
+                       "elegivel": fim1 + pd.Timedelta(days=30) <= hoje,
+                       "renovou": renovou})
+
+    if not linhas:
+        return vazio
+    t = pd.DataFrame(linhas)
+    meses = []
+    for mes, g in t.groupby("mes", sort=True):
+        el = g[g["elegivel"]]
+        meses.append({
+            "mes": mes,
+            "novos": int(len(g)),
+            "elegiveis": int(len(el)),
+            "renovaram": int(el["renovou"].sum()),
+            "taxa": float(round(100 * el["renovou"].mean(), 1)) if len(el) else None,
+            "em_andamento": int(len(g) - len(el)),
+        })
+    el = t[t["elegivel"]]
+    geral = {"elegiveis": int(len(el)), "renovaram": int(el["renovou"].sum()),
+             "taxa": float(round(100 * el["renovou"].mean(), 1)) if len(el) else None}
+    print(f"[fetch] Renovacao por coorte: {geral['renovaram']} de {geral['elegiveis']} "
+          f"pacientes novos elegiveis renovaram ({geral['taxa']}%)")
+    return {"meta": META_RENOVACAO, "meses": meses, "geral": geral}
 
 # ÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂ HISTÃÂÃÂRICO ÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂ
 
