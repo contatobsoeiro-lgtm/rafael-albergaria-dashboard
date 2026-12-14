@@ -679,17 +679,18 @@
   <div class="section-header section-toggle" data-section="estrategicas">
     <button class="section-collapse-btn" type="button" aria-label="Recolher/expandir"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg></button>
     <div class="section-header-title">📈 Análises Estratégicas</div>
-    <div class="section-header-sub">LTV por modalidade · MRR estimado</div>
+    <div class="section-header-sub">LTV real por paciente · renovação entre elegíveis · ticket por plano · MRR</div>
   </div>
 
   <div class="section-body" data-section="estrategicas">
 
   <div class="charts-row charts-row-3" style="margin-bottom:16px">
 
-    <!-- TICKET REAL & LTV POR MODALIDADE (estático — dados totais do trimestre) -->
+    <!-- TICKET POR MODALIDADE. Mede valor do CONTRATO, nao do cliente.
+         O LTV de verdade (receita por paciente) esta na tabela ao lado. -->
     <div class="chart-card">
-      <div class="chart-title">Ticket Real & LTV por Modalidade</div>
-      <div class="chart-sub">Valor médio por contrato · receita gerada por mês de serviço · % do faturamento total</div>
+      <div class="chart-title">Ticket por Modalidade</div>
+      <div class="chart-sub">Valor médio do contrato · receita por mês de serviço · % do faturamento. Não é LTV: não agrupa por paciente.</div>
       <table class="analytics-table">
         <thead><tr>
           <th>Plano</th><th>Vendas</th><th>Ticket Médio</th><th>R$/mês</th><th>% Fat.</th>
@@ -734,8 +735,36 @@
         </tr></tfoot>
       </table>
       <div id="ltv-insight" style="margin-top:12px;padding:10px 12px;background:#f0fdf4;border-radius:8px;font-size:12px;color:#15803d;line-height:1.5">
-        💡 <strong>Insight LTV:</strong> um paciente mensal vale R$190 por período. Migrando para trimestral, o LTV sobe 2,6× (R$495) sem aumentar o esforço de venda. Semestral = 3,4× e anual = 5,3×.
+        💡 <strong>Leitura:</strong> contrato maior não significa cliente melhor. Esta tabela mostra o tamanho do contrato; a renovação de cada plano está na tabela de LTV ao lado.
       </div>
+    </div>
+
+    <!-- LTV REAL POR PACIENTE: agrupa por paciente e mede renovacao so entre
+         quem teve o plano vencido. Vem de DATA.ltv, calculado no fetch_data. -->
+    <div class="chart-card">
+      <div class="chart-title">LTV e Renovação por Paciente</div>
+      <div class="chart-sub" id="ltvreal-sub">Receita acumulada por paciente · renovação medida só entre quem já teve o plano vencido</div>
+      <div class="mrr-grid" style="margin-bottom:10px">
+        <div class="mrr-item trim">
+          <div class="mrr-item-label">LTV médio</div>
+          <div class="mrr-item-value" id="ltvreal-medio">—</div>
+          <div class="mrr-item-sub" id="ltvreal-medio-sub">por paciente pagante</div>
+        </div>
+        <div class="mrr-item">
+          <div class="mrr-item-label">Renovação</div>
+          <div class="mrr-item-value" id="ltvreal-renov">—</div>
+          <div class="mrr-item-sub" id="ltvreal-renov-sub">entre elegíveis</div>
+        </div>
+      </div>
+      <table class="analytics-table">
+        <thead><tr>
+          <th>Plano de entrada</th><th>Elegíveis</th><th>Renovou</th><th>Taxa</th><th>LTV</th>
+        </tr></thead>
+        <tbody id="ltvreal-tbody">
+          <tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:16px">calculando…</td></tr>
+        </tbody>
+      </table>
+      <div id="ltvreal-insight" style="margin-top:12px;padding:10px 12px;background:#f0fdf4;border-radius:8px;font-size:12px;color:#15803d;line-height:1.5"></div>
     </div>
 
     <!-- MRR ESTIMADO (dinâmico) -->
@@ -1137,6 +1166,7 @@ function updateDashboard() {
   updateAdvanced();
   updateInsights();
   updateLTV();
+  updateLTVReal();
   updateMRR();
 }
 
@@ -1391,6 +1421,65 @@ function updateMRR() {
 }
 
 // =====================================================================
+// =====================================================================
+// LTV REAL POR PACIENTE — NAO respeita filtros de periodo, e de proposito.
+// LTV atravessa anos: quem entrou em 2025 e voltou em 2026 e um paciente so.
+// Fatiar por mes daria um numero sem sentido. Vem de DATA.ltv.
+// =====================================================================
+function updateLTVReal() {
+  const L = (typeof DATA !== 'undefined' && DATA.ltv) ? DATA.ltv : null;
+  const tbody = document.getElementById('ltvreal-tbody');
+  if (!L || !L.pacientes) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:16px">Sem dados</td></tr>';
+    return;
+  }
+  const setTxt = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  const setHtml = (id, v) => { const e = document.getElementById(id); if (e) e.innerHTML = v; };
+
+  setTxt('ltvreal-medio', 'R$ ' + fmt(L.medio));
+  setTxt('ltvreal-medio-sub', L.pacientes + ' pacientes · mediana R$ ' + fmt(L.mediano));
+  setTxt('ltvreal-renov', (L.renov_pct || 0).toString().replace('.', ',') + '%');
+  setTxt('ltvreal-renov-sub', L.renovou + ' de ' + L.elegiveis + ' com plano vencido');
+  setTxt('ltvreal-sub', 'Base inteira, nao o periodo filtrado. Renovacao so entre quem ja teve o plano vencido ha 30+ dias.');
+
+  const ORDEM = ['MENSAL', 'RECORRENTE', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL'];
+  const PILL = {MENSAL:'pill-blue', RECORRENTE:'pill-blue', TRIMESTRAL:'pill-green',
+                SEMESTRAL:'pill-purple', ANUAL:'pill-orange'};
+  const LBL = {MENSAL:'Mensal', RECORRENTE:'Recorrente', TRIMESTRAL:'Trimestral',
+               SEMESTRAL:'Semestral', ANUAL:'Anual'};
+  let rows = '', melhor = null, pior = null;
+  ORDEM.forEach(k => {
+    const d = L.por_plano && L.por_plano[k];
+    if (!d || !d.eleg) return;
+    // amostra pequena nao sustenta leitura: marcar em vez de esconder
+    const fraco = d.eleg < 40 ? ' <span title="amostra pequena" style="color:#f59e0b;font-weight:700">⚠</span>' : '';
+    if (d.eleg >= 40) {
+      if (!melhor || d.pct > melhor.pct) melhor = {k, ...d};
+      if (!pior   || d.pct < pior.pct)   pior   = {k, ...d};
+    }
+    rows += '<tr>' +
+      '<td><span class="pill ' + (PILL[k]||'') + '">' + (LBL[k]||k) + '</span>' + fraco + '</td>' +
+      '<td>' + d.eleg + '</td><td>' + d.renov + '</td>' +
+      '<td><strong>' + String(d.pct).replace('.', ',') + '%</strong></td>' +
+      '<td>R$ ' + fmt(d.ltv) + '</td></tr>';
+  });
+  if (tbody) tbody.innerHTML = rows || '<tr><td colspan="5" style="text-align:center;color:#94a3b8;padding:16px">Sem dados</td></tr>';
+
+  let txt = '';
+  if (melhor && pior && melhor.k !== pior.k) {
+    txt = '💡 <strong>' + (LBL[melhor.k]||melhor.k) + ' renova ' + String(melhor.pct).replace('.',',') +
+          '%</strong> e <strong>' + (LBL[pior.k]||pior.k) + ' renova ' + String(pior.pct).replace('.',',') + '%</strong>' +
+          ', mesmo o segundo tendo contrato maior. Contrato grande antecipa caixa; não garante que o paciente volte.';
+  }
+  const cen = (L.cenarios || []).find(c => c.alvo === 40);
+  if (cen) {
+    txt += (txt ? ' ' : '') + 'Levar a renovação de ' + String(L.renov_pct).replace('.',',') +
+           '% para 40% valeria cerca de <strong>R$ ' + fmt(cen.total) + '</strong> sobre os ' +
+           L.elegiveis + ' elegíveis (cenário, não receita contratada).';
+  }
+  setHtml('ltvreal-insight', txt);
+}
+
 // LTV TABLE — respeita filtros
 // =====================================================================
 function updateLTV() {

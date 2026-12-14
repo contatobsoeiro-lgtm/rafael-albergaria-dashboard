@@ -527,6 +527,126 @@ def calc_yoy(data_2025: dict, data_2026: dict) -> dict:
 
 # ÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂ BUILD COMPLETO ÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂÃÂ¢ÃÂÃÂ
 
+# -- LTV e renovacao por paciente ------------------------------------------
+# Metricas de carteira, nao de contrato. Agrupam por paciente e atravessam anos:
+# um paciente que entrou em 2025 e voltou em 2026 e UM paciente, nao dois.
+MESES_PLANO_LTV = {"MENSAL": 1, "TRIMESTRAL": 3, "SEMESTRAL": 6, "ANUAL": 12, "RECORRENTE": 1}
+
+# Linhas que nao sao paciente (turmas e produtos lancados como pessoa).
+# Sem isso o "Desafio de Verao" aparece como o cliente de maior LTV da base.
+NAO_PACIENTE = ("desafio", "turma", "mulherada", "plano gustavo", "classfit")
+
+
+def calc_ltv(df: pd.DataFrame) -> dict:
+    """
+    LTV observado (o que a base ja faturou por paciente) e renovacao medida
+    SO entre elegiveis: quem ja teve o plano vencido ha 30+ dias e portanto
+    teve chance real de renovar.
+
+    Comparar a renovacao de um mensal com a de um anual sem esse filtro infla
+    o mensal, que tem 12 oportunidades no mesmo periodo em que o anual tem 1.
+    """
+    vazio = {"pacientes": 0, "medio": 0, "mediano": 0, "ticket_entrada": 0,
+             "recompra_pct": 0, "elegiveis": 0, "renovou": 0, "renov_pct": 0,
+             "valor_recompra": 0, "freq_recompra": 0, "por_plano": {}, "cenarios": []}
+    if "paciente" not in df.columns or df.empty:
+        return vazio
+
+    d = df.copy()
+    # Normalizacao forte do nome. Sem remover acento e colapsar espaco duplo,
+    # "Jose  Silva" e "Jose Silva" viram dois pacientes e a recompra de quem
+    # voltou desaparece. A base tem ~90 nomes com espaco sobrando.
+    d["_pac"] = (d["paciente"].astype(str)
+                 .apply(lambda x: unicodedata.normalize("NFKD", x)
+                        .encode("ascii", "ignore").decode("ascii"))
+                 .str.lower().str.split().str.join(" "))
+    d = d[(d["_pac"] != "") & (d["_pac"] != "nan")]
+    d = d[~d["_pac"].str.contains("|".join(NAO_PACIENTE), na=False)]
+    d = d[pd.to_numeric(d["valor"], errors="coerce").fillna(0) > 0]
+    # LTV e receita REALIZADA. O resto do dashboard descarta so reembolso e
+    # mantem pendente; aqui pendente sai tambem, senao o LTV conta dinheiro
+    # que ainda nao entrou.
+    if "status" in d.columns:
+        d = d[d["status"].astype(str).str.strip().str.lower() == "pago"]
+    if d.empty:
+        return vazio
+
+    hoje = pd.Timestamp.today().normalize()
+    d = d.sort_values("data")
+    g = d.groupby("_pac")
+    receita = g["valor"].sum()
+    compras = g.size()
+    # .first() do pandas pega o primeiro valor NAO-NULO de CADA coluna, o que
+    # mistura linhas quando um campo esta vazio na venda de entrada. head(1)
+    # pega a primeira LINHA inteira, que e o que "plano de entrada" significa.
+    entrada = d.groupby("_pac", as_index=False).head(1).set_index("_pac")
+
+    pacientes = int(len(receita))
+    medio = float(receita.mean())
+    mediano = float(receita.median())
+    tkt_ent = float(entrada["valor"].mean())
+    multi = compras[compras > 1].index
+    recompra_pct = round(len(multi) / pacientes * 100, 1) if pacientes else 0
+
+    # valor e frequencia das recompras: tudo que veio DEPOIS da primeira venda
+    recompras = []
+    for _, grp in g:
+        if len(grp) > 1:
+            recompras.extend(grp["valor"].iloc[1:].tolist())
+    valor_recompra = float(pd.Series(recompras).mean()) if recompras else 0.0
+    freq_recompra = (len(recompras) / len(multi)) if len(multi) else 0.0
+
+    # elegiveis: o plano de ENTRADA ja venceu ha 30+ dias
+    por_plano, eleg_tot, renov_tot = {}, 0, 0
+    for plano, meses in MESES_PLANO_LTV.items():
+        alvo = entrada[entrada["modalidade"].astype(str).str.strip().str.upper() == plano]
+        if alvo.empty:
+            continue
+        venc = alvo["data"] + pd.DateOffset(months=meses)
+        eleg = alvo[(hoje - venc).dt.days >= 30]
+        if eleg.empty:
+            continue
+        idx = eleg.index
+        renov = [p for p in idx if compras.get(p, 0) > 1]
+        eleg_tot += len(idx); renov_tot += len(renov)
+        por_plano[plano] = {
+            "eleg": int(len(idx)),
+            "renov": int(len(renov)),
+            "pct": round(len(renov) / len(idx) * 100, 1),
+            "ltv": round(float(receita.loc[idx].mean())),
+            "ticket": round(float(eleg["valor"].mean())),
+        }
+
+    renov_pct = round(renov_tot / eleg_tot * 100, 1) if eleg_tot else 0
+
+    # cenarios: quanto valeria subir a renovacao entre os elegiveis.
+    # Hipotetico: supoe que o renovador marginal se comporte como o atual.
+    cenarios = []
+    if eleg_tot and freq_recompra and valor_recompra:
+        base = renov_pct / 100
+        for alvo_pct in (25, 30, 40):
+            ganho = (alvo_pct / 100 - base) * freq_recompra * valor_recompra
+            if ganho <= 0:
+                continue
+            cenarios.append({"alvo": alvo_pct, "ganho_pac": round(ganho, 2),
+                             "total": round(ganho * eleg_tot)})
+
+    return {
+        "pacientes": pacientes,
+        "medio": round(medio),
+        "mediano": round(mediano),
+        "ticket_entrada": round(tkt_ent),
+        "recompra_pct": recompra_pct,
+        "elegiveis": int(eleg_tot),
+        "renovou": int(renov_tot),
+        "renov_pct": renov_pct,
+        "valor_recompra": round(valor_recompra),
+        "freq_recompra": round(freq_recompra, 2),
+        "por_plano": por_plano,
+        "cenarios": cenarios,
+    }
+
+
 def build_data_object(df: pd.DataFrame) -> dict:
     """
     ConstrÃÂÃÂ³i DATA completo com todos os anos, combinaÃÂÃÂ§ÃÂÃÂµes e YoY.
@@ -617,6 +737,13 @@ def build_data_object(df: pd.DataFrame) -> dict:
     if "2025" in data and "2026" in data:
         data["compare"] = calc_yoy(data["2025"], data["2026"])
         print(f"[fetch] Comparativo YoY calculado.")
+
+    # LTV e renovacao: no nivel RAIZ, nao por ano. O paciente que entrou em 2025
+    # e voltou em 2026 e um paciente so, entao a conta nao pode ser fatiada por ano.
+    data["ltv"] = calc_ltv(df)
+    _l = data["ltv"]
+    print(f"[fetch] LTV: {_l['pacientes']} pacientes | medio R$ {_l['medio']} | "
+          f"renovacao {_l['renov_pct']}% entre {_l['elegiveis']} elegiveis")
 
     # Compat: mantÃÂÃÂ©m "all" no nÃÂÃÂ­vel raiz apontando para o ano mais recente
     latest = anos[-1]
